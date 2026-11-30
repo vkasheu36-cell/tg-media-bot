@@ -4625,7 +4625,25 @@ try:  # curl_cffi даёт TLS-отпечаток Chrome; без него раб
 except Exception:  # noqa: BLE001
     _cffi = None
 
-_FA_SESSION = None
+# Несколько TLS-отпечатков: Cloudflare пускает не каждый, и «просто Chrome»
+# тоже иногда режет. Пробуем по очереди, пока кто-то не пройдёт.
+_FA_TLS_PROFILES = ("chrome124", "chrome", "safari180", "firefox135")
+_FA_PROFILE_UA = {
+    "safari180": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    ),
+    "firefox135": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) "
+        "Gecko/20100101 Firefox/135.0"
+    ),
+}
+_FA_SESSIONS: list[tuple[str, object]] = []
+_FA_SESSION_LOCK = threading.Lock()
+_FA_WARM_AT: dict[str, float] = {}
+_FA_WARM_TTL = 600.0
+_FA_WARM_TIMEOUT = 8.0
+
 # Chrome-отпечаток и куки уже проверены /fa_debug — запоминаем найденную
 # картинку, чтобы повтор не упирался в Cloudflare на странице работы.
 _FA_RESOLVED: dict[str, tuple[float, str, str, str]] = {}
@@ -4761,20 +4779,74 @@ def _fa_opener():
         return _FA_STATE["opener"]
 
 
-def _fa_session():
-    """Сессия curl_cffi с TLS-отпечатком Chrome.
+def _fa_sessions() -> list[tuple[str, object]]:
+    """Лениво поднимаем сессии с разными TLS-отпечатками."""
+    if _FA_SESSIONS:
+        return _FA_SESSIONS
+    with _FA_SESSION_LOCK:
+        if _FA_SESSIONS:
+            return _FA_SESSIONS
+        if _cffi is None:
+            return []
+        for profile in _FA_TLS_PROFILES:
+            try:
+                session = _cffi.Session(impersonate=profile)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("FurAffinity: профиль %s не поднялся: %s", profile, exc)
+                continue
+            _FA_SESSIONS.append((profile, session))
+        if not _FA_SESSIONS:
+            log.warning(
+                "FurAffinity: ни один TLS-профиль не поднялся, работаю через urllib"
+            )
+        else:
+            log.info(
+                "FurAffinity: TLS-профили: %s", ", ".join(p for p, _ in _FA_SESSIONS)
+            )
+        return _FA_SESSIONS
 
-    Cloudflare проверяет не только cookies, но и отпечаток TLS/HTTP2: у urllib
-    он «питоновский», и челлендж прилетает даже с валидной сессией. curl_cffi
-    повторяет рукопожатие Chrome, поэтому шансов пройти заметно больше.
-    """
-    global _FA_SESSION
-    if _FA_SESSION is None and _cffi is not None:
-        try:
-            _FA_SESSION = _cffi.Session(impersonate="chrome")
-        except Exception as exc:  # noqa: BLE001
-            log.warning("FurAffinity: curl_cffi не поднялся (%s), работаю через urllib", exc)
-    return _FA_SESSION
+
+def _fa_profile_ua(profile: str, ua: str) -> str:
+    """Для Safari/Firefox меняем и UA — иначе CF видит разнобой."""
+    custom = _FA_PROFILE_UA.get(profile)
+    return custom if custom and ua == FA_UA else ua
+
+
+def _fa_tls_report() -> str:
+    """Что показать в /fa_debug про отпечатки."""
+    if _cffi is None:
+        return "urllib (без curl_cffi)"
+    names = [profile for profile, _ in _fa_sessions()]
+    return ", ".join(names) if names else "curl_cffi (профили не поднялись)"
+
+
+def _fa_warm(session: object, profile: str, proxy: str | None) -> None:
+    """Лёгкий прогрев: зайти на главную перед страницей работы."""
+    now = time.monotonic()
+    if now - _FA_WARM_AT.get(profile, 0.0) < _FA_WARM_TTL:
+        return
+    home = "https://www.furaffinity.net/"
+    try:
+        session.get(
+            home,
+            headers=_fa_headers(home, _fa_profile_ua(profile, FA_UA)),
+            timeout=_FA_WARM_TIMEOUT,
+            proxy=proxy or None,
+        )
+        _FA_WARM_AT[profile] = now
+        log.debug("FurAffinity: прогрев через %s", profile)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("FurAffinity: прогрев %s не удался: %s", profile, exc)
+
+
+def _fa_body_blocked(data: bytes) -> bool:
+    head = data[:4000].lower()
+    return (
+        b"just a moment" in head
+        or b"attention required" in head
+        or b"cf-chl" in head
+        or b"enable javascript and cookies" in head
+    )
 
 
 def _fa_request(
@@ -4787,32 +4859,59 @@ def _fa_request(
     proxy: str | None = None,
     **extra: str,
 ) -> bytes:
-    """Один HTTP-запрос к FA: curl_cffi с отпечатком Chrome, иначе urllib."""
-    headers = _fa_headers(url, ua, **extra)
-    session = _fa_session()
-    if session is not None:
-        response = session.request(
-            method,
-            url,
-            data=data,
-            headers=headers,
-            timeout=timeout,
-            proxy=proxy or None,
-            allow_redirects=True,
+    """Запрос к FA: перебираем TLS-профили, пока CF не пропустит один."""
+    sessions = _fa_sessions()
+    if not sessions:
+        request = urllib.request.Request(
+            url, data=data, headers=_fa_headers(url, ua, **extra)
         )
-        if response.status_code >= 400:
-            raise urllib.error.HTTPError(
-                url,
-                response.status_code,
-                f"HTTP {response.status_code}",
-                response.headers,
-                io.BytesIO(response.content),
-            )
-        return response.content
+        with _fa_opener().open(request, timeout=timeout) as response:
+            return response.read()
 
-    request = urllib.request.Request(url, data=data, headers=headers)
-    with _fa_opener().open(request, timeout=timeout) as response:
-        return response.read()
+    # POST (вход) не повторяем: можно дважды отправить форму
+    attempts = sessions if method == "GET" else sessions[:1]
+    first_error: Exception | None = None
+    for profile, session in attempts:
+        headers = _fa_headers(url, _fa_profile_ua(profile, ua), **extra)
+        if method == "GET" and _is_fa(url):
+            _fa_warm(session, profile, proxy)
+        try:
+            response = session.request(
+                method,
+                url,
+                data=data,
+                headers=headers,
+                timeout=timeout,
+                proxy=proxy or None,
+                allow_redirects=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if first_error is None:
+                first_error = exc
+            log.debug("FurAffinity: профиль %s не сходил: %s", profile, exc)
+            continue
+        if response.status_code < 400:
+            return response.content
+        if (
+            method == "GET"
+            and response.status_code in (403, 503)
+            and _fa_body_blocked(response.content)
+        ):
+            log.info("FurAffinity: CF-челлендж на %s, пробую следующий", profile)
+            continue
+        raise urllib.error.HTTPError(
+            url,
+            response.status_code,
+            f"HTTP {response.status_code}",
+            response.headers,
+            io.BytesIO(response.content),
+        )
+
+    if first_error is not None:
+        raise first_error
+    raise urllib.error.HTTPError(
+        url, 403, "HTTP 403 (Cloudflare)", {}, io.BytesIO(b"")
+    )
 
 
 def _fa_get(
@@ -5329,12 +5428,7 @@ def _fa_diagnose_sync(url: str) -> str:
     if _fa_is_art(url):
         lines = [
             f"URL картинки: {url}",
-            "TLS-отпечаток: "
-            + (
-                "Chrome (curl_cffi)"
-                if _cffi is not None
-                else "urllib (без curl_cffi)"
-            ),
+            "TLS-отпечаток: " + _fa_tls_report(),
             f"FA_PROXY: {FA_PROXY or 'не задан'}",
         ]
         attempts: list[tuple[str, str | None]] = [("напрямую", None)]
@@ -5380,8 +5474,7 @@ def _fa_diagnose_sync(url: str) -> str:
     lines = [
         f"URL: {direct}",
         f"Логин: {FA_LOGIN or '—'} | FA_COOKIE: {'задан' if FA_COOKIE else 'нет'}",
-        "TLS-отпечаток: "
-        + ("Chrome (curl_cffi)" if _cffi is not None else "urllib (без curl_cffi)"),
+        "TLS-отпечаток: " + _fa_tls_report(),
         f"FA_PROXY: {FA_PROXY or 'не задан'}",
     ]
 

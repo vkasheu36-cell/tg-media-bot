@@ -748,9 +748,9 @@ async def cmd_fa_debug(message: Message) -> None:
         return
     status = await message.answer("🔎 Проверяю FurAffinity…")
     try:
-        report = await asyncio.wait_for(fa_diagnose(parts[1].strip()), timeout=150)
+        report = await asyncio.wait_for(fa_diagnose(parts[1].strip()), timeout=240)
     except asyncio.TimeoutError:
-        report = "Не успел: FurAffinity отвечал дольше 150 секунд."
+        report = "Не успел: FurAffinity отвечал дольше 240 секунд."
     except Exception as exc:  # noqa: BLE001
         report = f"{type(exc).__name__}: {exc}"
     text = html.escape(report)

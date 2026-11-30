@@ -41,6 +41,11 @@ _conn.executescript(
         user_id    TEXT PRIMARY KEY,
         payload    TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS fa_bind (
+        work_url   TEXT PRIMARY KEY,
+        image_url  TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
     """
 )
 _conn.commit()
@@ -181,3 +186,56 @@ def toggle_setting(user_id: int | str, key: str) -> bool:
     settings[key] = not settings[key]
     save_settings(user_id, settings)
     return settings[key]
+
+
+# ---------------------------------------------------------------- FurAffinity
+# Когда Cloudflare не пускает сервер к странице работы, пользователь один раз
+# даёт прямую ссылку на файл. Ключ — ссылка на работу в том виде, в котором её
+# прислали; при повторе берём сохранённый файл, минуя страницу.
+
+
+def _fa_bind_keys(work_url: str) -> list[str]:
+    """Основной ключ — как прислали; плюс варианты со слешем на конце."""
+    url = work_url.strip()
+    keys = [url]
+    no_slash = url.rstrip("/")
+    if no_slash != url:
+        keys.append(no_slash)
+    else:
+        keys.append(url + "/")
+    return list(dict.fromkeys(keys))
+
+
+def fa_bind_set(work_url: str, image_url: str) -> None:
+    """Привязать работу к прямой ссылке на картинку."""
+    _conn.execute(
+        "INSERT OR REPLACE INTO fa_bind VALUES (?, ?, ?)",
+        (work_url.strip(), image_url.strip(), time.time()),
+    )
+    _conn.commit()
+
+
+def fa_bind_get(work_url: str) -> str | None:
+    """Прямая ссылка на файл для этой работы, если она была привязана."""
+    for key in _fa_bind_keys(work_url):
+        row = _conn.execute(
+            "SELECT image_url FROM fa_bind WHERE work_url = ?", (key,)
+        ).fetchone()
+        if row:
+            return row["image_url"]
+    return None
+
+
+def fa_bind_delete(work_url: str) -> bool:
+    """Убрать привязку. Возвращает True, если что-то удалилось."""
+    found = False
+    for key in _fa_bind_keys(work_url):
+        cur = _conn.execute("DELETE FROM fa_bind WHERE work_url = ?", (key,))
+        found = found or cur.rowcount > 0
+    _conn.commit()
+    return found
+
+
+def fa_bind_count() -> int:
+    row = _conn.execute("SELECT COUNT(*) AS n FROM fa_bind").fetchone()
+    return int(row["n"])

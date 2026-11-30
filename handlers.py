@@ -115,7 +115,10 @@ HELP_TEXT = (
     "• <code>/id</code> — ваш Telegram ID (для приватного режима)\n"
     "• <code>/yt_debug https://youtu.be/...</code> — почему YouTube не качается\n"
     "• <code>/vk_debug https://vk.com/wall-...</code> — принял ли VK куки "
-    "и видит ли фото в посте\n\n"
+    "и видит ли фото в посте\n"
+    "• <code>/fa_bind ссылка_на_работу прямая_ссылка_на_картинку</code> — "
+    "если FurAffinity закрыт Cloudflare, привязать работу к файлу один раз\n"
+    "• <code>/fa_unbind ссылка_на_работу</code> — удалить такую привязку\n\n"
     "YouTube качается напрямую (yt-dlp + cookies из COOKIES_FILE). VK и X —\n"
     "своим путём (без cobalt). Остальные сервисы сначала идут через cobalt, а\n"
     "если он не справился — через yt-dlp.\n"
@@ -770,6 +773,50 @@ async def cmd_fa_debug(message: Message) -> None:
         await message.answer(body)
     for chunk in chunks[1:]:
         await message.answer(f"<pre>{chunk}</pre>")
+
+
+@router.message(Command("fa_bind"))
+async def cmd_fa_bind(message: Message, command: CommandObject) -> None:
+    """Привязать работу FA к прямой ссылке на файл, если CF не пускает к странице."""
+    args = (command.args or "").split()
+    if len(args) < 2:
+        await message.answer(
+            "Пришлите ссылку на работу и прямую ссылку на картинку через пробел:\n"
+            "<code>/fa_bind https://www.furaffinity.net/view/67197390/ "
+            "https://d.furaffinity.net/art/.../...png</code>\n\n"
+            "Прямую ссылку берите в браузере: ПКМ по картинке → "
+            "«Копировать адрес изображения»."
+        )
+        return
+    work_url, image_url = args[0], args[1]
+    if "furaffinity" not in work_url.lower() or "furaffinity" not in image_url.lower():
+        await message.answer("Нужны две ссылки FurAffinity: работа и картинка.")
+        return
+    if not image_url.lower().startswith("http"):
+        await message.answer("Вторая ссылка должна начинаться с http.")
+        return
+    storage.fa_bind_set(work_url, image_url)
+    log.info("FA: привязал %s → %s", work_url[:70], image_url[:70])
+    await message.answer(
+        "✅ Готово. Теперь пришлите ссылку на работу — бот возьмёт "
+        "сохранённую картинку, даже если Cloudflare не пускает к странице.\n"
+        "Отменить: <code>/fa_unbind " + html.escape(work_url) + "</code>"
+    )
+
+
+@router.message(Command("fa_unbind"))
+async def cmd_fa_unbind(message: Message, command: CommandObject) -> None:
+    """Убрать привязку работы FurAffinity."""
+    work_url = (command.args or "").strip()
+    if not work_url:
+        await message.answer(
+            "Пришлите ссылку на работу, которую нужно отвязать:\n"
+            "<code>/fa_unbind https://www.furaffinity.net/view/67197390/</code>\n"
+            f"Сейчас привязано: {storage.fa_bind_count()}."
+        )
+        return
+    removed = storage.fa_bind_delete(work_url)
+    await message.answer("✅ Привязка удалена." if removed else "Такой привязки нет.")
 
 
 @router.message(Command("vk_debug"))
@@ -1582,6 +1629,12 @@ async def handle_link(message: Message, url: str) -> None:
         await handle_vk(message, url)
         return
 
+    # FurAffinity: если работа привязана к прямой ссылке, качаем файл напрямую,
+    # минуя страницу, которую может резать Cloudflare. В подписи остаётся та
+    # ссылка на работу, которую прислал пользователь.
+    bound_image = storage.fa_bind_get(url) if "furaffinity" in url.lower() else None
+    download_url = bound_image or url
+
     status = await message.answer("⬇️ Скачиваю…")
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(dir=DOWNLOADS_DIR))
@@ -1596,7 +1649,7 @@ async def handle_link(message: Message, url: str) -> None:
             async with _semaphore:
                 path, info = await asyncio.wait_for(
                     download_media(
-                        url, tmp_dir, on_progress=progress.update, cancel=cancel
+                        download_url, tmp_dir, on_progress=progress.update, cancel=cancel
                     ),
                     timeout=600,
                 )

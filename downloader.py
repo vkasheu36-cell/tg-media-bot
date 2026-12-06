@@ -23,6 +23,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 import yt_dlp
 
+try:  # появился в yt-dlp 2025.x; без него просто не включаем подмену TLS
+    from yt_dlp.networking.impersonate import ImpersonateTarget as _ImpersonateTarget
+except Exception:  # noqa: BLE001
+    _ImpersonateTarget = None
+
 from config import (
     COBALT_API,
     COBALT_PROXY,
@@ -30,6 +35,7 @@ from config import (
     COBALT_SERVICES,
     COBALT_YOUTUBE,
     COOKIES_FILE,
+    DOWNLOADS_DIR,
     FA_COOKIE,
     FA_LOGIN,
     FA_PASSWORD,
@@ -38,6 +44,7 @@ from config import (
     MAX_UPLOAD_MB,
     POT_SERVER,
     PROXY,
+    SOUNDCLOUD_CLIENT_ID,
     VK_COOKIE,
     VK_TOKEN,
     YT_PLAYER_CLIENT,
@@ -149,8 +156,186 @@ def _yt_proxy() -> str | None:
     return YT_PROXY or PROXY
 
 
-def _opts() -> dict:
-    """Базовые опции yt-dlp (общие для всех запросов)."""
+_SC_CACHE_DIR = DOWNLOADS_DIR / ".yt-cache"
+_SC_MIN_KEY_LEN = 32
+
+# Ключ, добытый в рантайме (обычно из виджета SoundCloud), важнее того, что
+# лежит в SOUNDCLOUD_CLIENT_ID: встроенный ключ рано или поздно устаревает.
+_SC_RUNTIME_CLIENT_ID: str | None = None
+_SC_DISCOVERY_LOCK = threading.Lock()
+
+
+def _soundcloud_key() -> str:
+    """Актуальный client_id: найденный в рантайме важнее встроенного."""
+    key = (_SC_RUNTIME_CLIENT_ID or SOUNDCLOUD_CLIENT_ID or "").strip()
+    return "" if key.lower() in {"off", "none", "0"} else key
+
+
+def _soundcloud_cachedir() -> str:
+    """Кэш yt-dlp для SoundCloud с готовым client_id.
+
+    Главная страница SoundCloud периодически закрыта AWS WAF, поэтому
+    ``_update_client_id`` падает с «Unable to extract client id». Кэш с
+    ключом позволяет вообще не открывать страницу (yt-dlp сначала смотрит
+    в кэш). Ключ обновляется в рантайме через виджет SoundCloud.
+    """
+    try:
+        _SC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        key = _soundcloud_key()
+        if key:
+            path = _SC_CACHE_DIR / "soundcloud" / "client_id.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                current = json.loads(path.read_text(encoding="utf-8")).get("data")
+            except (OSError, ValueError):
+                current = None
+            if current != key:
+                path.write_text(
+                    json.dumps(
+                        {
+                            "yt-dlp_version": yt_dlp.version.__version__,
+                            "data": key,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+    except OSError as exc:  # noqa: BLE001 — кэш не критичен для работы
+        log.warning("SoundCloud: не удалось подготовить кэш client_id: %s", exc)
+    return str(_SC_CACHE_DIR)
+
+
+def _soundcloud_needs_new_key(exc: Exception) -> bool:
+    """Стоит ли обновить client_id SoundCloud после этой ошибки.
+
+    Кроме явного 401/403 сюда попадает неудачное скачивание главной страницы:
+    yt-dlp идёт за ключом именно туда, когда старый не принят, а страница
+    закрыта AWS WAF. Виджетный поиск ключа страницу не трогает.
+    """
+    low = str(exc).lower()
+    return any(
+        marker in low
+        for marker in (
+            "client id",
+            "client_id",
+            "http error 401",
+            "http error 403",
+            "unable to download webpage",
+            "timed out",
+            "timeout",
+            "ssl",
+            "eof",
+        )
+    )
+
+
+def _soundcloud_fetch(url: str, timeout: int = 20, allow_404: bool = False) -> bytes:
+    """GET для SoundCloud: Chrome-отпечаток, если есть curl_cffi."""
+    if globals().get("_cffi") is not None:
+        with _cffi.Session(impersonate="chrome") as session:
+            response = session.get(url, timeout=timeout)
+            if response.status_code >= 400 and not (
+                allow_404 and response.status_code == 404
+            ):
+                raise DownloadError(f"HTTP {response.status_code}")
+            return response.content
+    return _http_get(url, timeout=timeout)
+
+
+def _soundcloud_key_works(client_id: str, url: str = "", timeout: int = 15) -> bool:
+    """Проверяет ключ настоящим запросом к api-v2 (resolve или поиск)."""
+    if url:
+        api = (
+            "https://api-v2.soundcloud.com/resolve?url="
+            + urllib.parse.quote(url, safe="")
+        )
+    else:
+        api = "https://api-v2.soundcloud.com/search/tracks?q=test&limit=1"
+    api += "&client_id=" + urllib.parse.quote(client_id, safe="")
+    try:
+        _soundcloud_fetch(api, timeout=timeout)
+        return True
+    except Exception:  # noqa: BLE001 — любой сбой = ключ не подошёл
+        return False
+
+
+def _soundcloud_client_id_from_widget(url: str = "") -> str | None:
+    """Достаёт client_id из JS-виджета SoundCloud.
+
+    Главная страница сервиса закрыта AWS WAF, а виджет ``w.soundcloud.com``
+    открывается: он подключает бандл ``widget.sndcdn.com``, внутри которого
+    лежит текущий публичный ключ. Кандидаты проверяем запросом к api-v2.
+    """
+    widget = "https://w.soundcloud.com/player/?url=" + urllib.parse.quote(
+        url or "https://soundcloud.com/", safe=""
+    )
+    try:
+        # Даже для неизвестной ссылки виджет отвечает страницей с бандлами
+        # (статус 404), поэтому 404 здесь не ошибка.
+        page = _soundcloud_fetch(widget, allow_404=True).decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SoundCloud: виджет недоступен: %s", exc)
+        return None
+
+    seen: set[str] = set()
+    for src in reversed(re.findall(r'<script[^>]+src="([^"]+)"', page)):
+        if "widget.sndcdn.com" not in src:
+            continue
+        try:
+            bundle = _soundcloud_fetch(src, timeout=45).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("SoundCloud: JS %s не скачался: %s", src, exc)
+            continue
+
+        candidates = re.findall(
+            r'client_id\s*[:=]\s*["\']([0-9a-zA-Z]{32})["\']', bundle
+        )
+        if not candidates:
+            # В бандле ключ бывает тернарным: client_id:a?"ключ1":"ключ2".
+            candidates = re.findall(
+                r'client_id.{0,120}?["\']([0-9a-zA-Z]{32})["\']', bundle
+            )
+        for client_id in candidates:
+            if client_id in seen:
+                continue
+            seen.add(client_id)
+            if _soundcloud_key_works(client_id, url):
+                return client_id
+    return None
+
+
+def _soundcloud_refresh_client_id(url: str) -> str | None:
+    """Ищет новый client_id; параллельные попытки ждут один поиск."""
+    global _SC_RUNTIME_CLIENT_ID
+    with _SC_DISCOVERY_LOCK:
+        client_id = _soundcloud_client_id_from_widget(url)
+        if client_id:
+            _SC_RUNTIME_CLIENT_ID = client_id
+            log.info("SoundCloud: обновлён client_id")
+        return client_id
+
+
+def _soundcloud_ensure_key(url: str, timeout: int = 15) -> None:
+    """Заранее проверяет ключ перед скачиванием и обновляет, если протух.
+
+    При 401 yt-dlp идёт за ключом на главную страницу сервиса, а она закрыта
+    AWS WAF — это десятки секунд таймаутов. Один resolve-запрос дешевле.
+    """
+    key = _soundcloud_key()
+    if key and _soundcloud_key_works(key, url, timeout=timeout):
+        return
+    if _soundcloud_refresh_client_id(url):
+        return
+    log.warning("SoundCloud: ключ не обновился — пробуем скачать как есть")
+
+
+def _opts(url: str = "", proxy: str | None = None) -> dict:
+    """Базовые опции yt-dlp (общие для всех запросов).
+
+    ``url`` нужен, чтобы выбрать прокси: WARP/YT_PROXY помогает YouTube, но
+    остальным сервисам он же иногда мешает. Например, SoundCloud с российской
+    точки выхода WARP отвечает SSL EOF, а напрямую с Render качается нормально.
+    ``proxy`` задаёт прокси явно (для мест, где он нужен независимо от ссылки).
+    """
     opts: dict = {
         "quiet": True,
         "no_warnings": True,
@@ -165,9 +350,19 @@ def _opts() -> dict:
     }
     if COOKIES_FILE:
         opts["cookiefile"] = writable_cookie_copy(COOKIES_FILE)
-    proxy = _yt_proxy()
-    if proxy:
-        opts["proxy"] = proxy
+    chosen_proxy = proxy if proxy is not None else (
+        _yt_proxy() if is_youtube(url) else PROXY
+    )
+    if chosen_proxy:
+        opts["proxy"] = chosen_proxy
+    # SoundCloud: главная страница часто за AWS WAF, поэтому берём client_id
+    # из своего кэша, а не выскребаем его со страницы при каждом запросе.
+    if _is_soundcloud(url):
+        opts["cachedir"] = _soundcloud_cachedir()
+        # SoundCloud режет часть TLS-отпечатков python. Chrome-отпечаток из
+        # curl_cffi обычно проходит; без библиотеки просто не включаем.
+        if globals().get("_cffi") is not None and _ImpersonateTarget is not None:
+            opts["impersonate"] = _ImpersonateTarget("chrome")
     extractor_args: dict[str, dict[str, list[str]]] = {}
     # С cookies клиенты по умолчанию упираются в PO-токен, а web_embedded
     # отдаёт полный набор форматов — поэтому с авторизацией он идёт первым.
@@ -208,7 +403,7 @@ _yt_client: str | None = None
 
 def _yt_client_opts(client: str) -> dict:
     """Опции yt-dlp с принудительным player_client для YouTube."""
-    opts = _opts()
+    opts = _opts(proxy=_yt_proxy())
     args = dict(opts.get("extractor_args") or {})
     args["youtube"] = {"player_client": [client]}
     opts["extractor_args"] = args
@@ -378,6 +573,17 @@ def _public_url(url: str) -> str:
         if match:
             return f"https://youtu.be/{match.group(1)}"
     return url
+
+
+def _is_soundcloud(url: str) -> bool:
+    """SoundCloud: обычные, короткие (snd.sc) и мобильные (on.soundcloud.com)."""
+    host = (urlsplit(url).netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return (
+        host in {"soundcloud.com", "snd.sc", "on.soundcloud.com"}
+        or host.endswith(".soundcloud.com")
+    )
 
 
 def _is_vk(url: str) -> bool:
@@ -1470,7 +1676,7 @@ def _reddit_download_sync(
     if cancel is not None and cancel.is_set():
         raise DownloadCancelled()
 
-    opts: dict = _opts() | {
+    opts: dict = _opts(media_url) | {
         "noplaylist": True,
         "outtmpl": str(out_dir / "%(title).60s [%(id)s].%(ext)s"),
         "progress_hooks": _progress_hook(on_progress, None, cancel),
@@ -2162,7 +2368,7 @@ def _pinterest_hls_download(
     cancel=None,
 ) -> tuple[Path, int]:
     """HLS-вариант: yt-dlp сам соберёт сегменты в mp4 (нужен ffmpeg)."""
-    opts = _opts() | {
+    opts = _opts(proxy=_yt_proxy()) | {
         "noplaylist": True,
         "outtmpl": str(out_dir / "pinterest-hls.%(ext)s"),
         "format": "bv*+ba/b",
@@ -2394,8 +2600,35 @@ def friendly_error(exc: Exception, url: str | None = None) -> str:
     # Готовое объяснение по фото VK не должно перебиваться общей веткой про login.
     if str(exc).startswith("VK: это фото"):
         return str(exc)
+    # Уже готовые сообщения SoundCloud возвращаем как есть.
+    if str(exc).startswith("SoundCloud:"):
+        return str(exc)
     if "not allowed to view this community" in low or "vk:wallpost" in low:
         return VK_PAGE_LOCKED
+
+    # SoundCloud: cookies не помогают, поэтому общие ветки про вход и 403
+    # только путают. Отдельно объясняем проблемы с ключом доступа и сетью.
+    if url and _is_soundcloud(url):
+        if "client id" in low or "client_id" in low:
+            return (
+                f"{prefix}не получил ключ доступа к сервису.\n"
+                "Повторите через минуту; если не помогает — обновите "
+                "SOUNDCLOUD_CLIENT_ID или включите COBALT_API."
+            )
+        if (
+            "ssl" in low
+            or "eof" in low
+            or "connection" in low
+            or "timed out" in low
+            or "timeout" in low
+            or "unable to download webpage" in low
+            or "http error 401" in low
+            or "http error 403" in low
+        ):
+            return (
+                f"{prefix}сервер не смог подключиться к сервису.\n"
+                "Повторите позже; если не помогает — включите COBALT_API."
+            )
 
     if "requested format is not available" in low:
         if url and is_youtube(url):
@@ -2772,10 +3005,33 @@ async def resolve_music_link(url: str) -> str | None:
 
 def _search_sync(query: str, provider: str, limit: int) -> list[Track]:
     prefix = "ytsearch" if provider == "yt" else "scsearch"
-    opts = _opts() | {"extract_flat": "in_playlist", "skip_download": True}
+    # YouTube — через YT_PROXY/WARP, SoundCloud — напрямую (см. _opts).
+    sample = "https://youtu.be/x" if provider == "yt" else "https://soundcloud.com/"
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        data = ydl.extract_info(f"{prefix}{limit}:{query}", download=False)
+    def _run() -> dict | None:
+        opts = _opts(sample) | {
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(f"{prefix}{limit}:{query}", download=False)
+
+    if provider == "sc":
+        # Протухший ключ ломает поиск так же, как скачивание: чиним заранее,
+        # но с коротким таймаутом, чтобы не съесть общий дедлайн поиска.
+        _soundcloud_ensure_key("", timeout=4)
+
+    try:
+        data = _run()
+    except Exception as exc:
+        if (
+            provider == "sc"
+            and _soundcloud_needs_new_key(exc)
+            and _soundcloud_refresh_client_id("")
+        ):
+            data = _run()
+        else:
+            raise
 
     tracks: list[Track] = []
     for entry in (data or {}).get("entries") or []:
@@ -3358,6 +3614,11 @@ def is_youtube(url: str) -> bool:
         or host.endswith("youtu.be")
         or host.endswith("youtube-nocookie.com")
     )
+
+
+def is_soundcloud(url: str) -> bool:
+    """SoundCloud — аудиосервис: ссылку качаем сразу в mp3, без «видео»-пути."""
+    return _is_soundcloud(url)
 
 
 def _yt_bot_check(exc: Exception) -> bool:
@@ -4217,33 +4478,48 @@ def _download_audio_sync(
         return _zvyki_from_url_sync(track.url, out_dir, on_progress, cancel)
 
     url = _vk_url(track.url) if _is_vk(track.url) else track.url
+    if _is_soundcloud(url):
+        _soundcloud_ensure_key(url)
 
-    opts = _opts() | {
-        "format": "bestaudio/best",
-        "outtmpl": str(out_dir / "%(title).80s.%(ext)s"),
-        "writethumbnail": True,
-        "progress_hooks": _progress_hook(on_progress, None, cancel),
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            },
-            {"key": "FFmpegMetadata", "add_metadata": True},
-            {"key": "EmbedThumbnail", "already_have_thumbnail": True},
-        ],
-    }
+    def _audio_opts() -> dict:
+        return _opts(url) | {
+            "format": "bestaudio/best",
+            "outtmpl": str(out_dir / "%(title).80s.%(ext)s"),
+            "writethumbnail": True,
+            "progress_hooks": _progress_hook(on_progress, None, cancel),
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                },
+                {"key": "FFmpegMetadata", "add_metadata": True},
+                {"key": "EmbedThumbnail", "already_have_thumbnail": True},
+            ],
+        }
 
     try:
         info = _extract_with_rescue(
-            _public_url(url), opts, download=True, cancel=cancel
+            _public_url(url), _audio_opts(), download=True, cancel=cancel
         )
     except DownloadCancelled:
         raise
     except Exception as exc:
         if cobalt_error and _yt_bot_check(exc):
             raise DownloadError(cobalt_error) from exc
-        raise
+        # Ключ доступа SoundCloud меняется время от времени: старый даёт 401,
+        # после чего yt-dlp идёт за новым на главную страницу, а она за AWS
+        # WAF. Достаём свежий ключ из виджета и пробуем ещё раз.
+        if _is_soundcloud(url) and _soundcloud_needs_new_key(exc):
+            if _soundcloud_refresh_client_id(url):
+                _clear_dir(out_dir)
+                info = _extract_with_rescue(
+                    _public_url(url), _audio_opts(), download=True, cancel=cancel
+                )
+            else:
+                raise
+        else:
+            raise
 
     mp3_files = sorted(out_dir.glob("*.mp3"), key=lambda p: p.stat().st_mtime, reverse=True)
     if mp3_files:
@@ -6248,7 +6524,7 @@ def _download_media_sync(
         if cancel is not None and cancel.is_set():
             raise DownloadCancelled()
         return _extract_with_rescue(
-            url, _opts() | {"skip_download": True}, cancel=cancel
+            url, _opts(url) | {"skip_download": True}, cancel=cancel
         )
 
     try:
@@ -6353,7 +6629,7 @@ def _download_media_sync(
             if leftover.is_file():
                 leftover.unlink(missing_ok=True)
 
-        opts = _opts() | {
+        opts = _opts(url) | {
             "format": fmt,
             "merge_output_format": "mp4",
             "playlist_items": "1",

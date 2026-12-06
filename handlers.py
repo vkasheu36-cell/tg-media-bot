@@ -46,6 +46,7 @@ from downloader import (
     download_x,
     fa_diagnose,
     is_music_link,
+    is_soundcloud,
     is_vk,
     is_x,
     is_youtube,
@@ -970,6 +971,20 @@ async def on_text(message: Message) -> None:
     await handle_music(message, text)
 
 
+async def handle_audio_link(message: Message, url: str) -> None:
+    """Прямая ссылка на аудиосервис (SoundCloud): сразу качаем mp3."""
+    track = Track(
+        provider="sc",
+        video_id="",
+        url=url,
+        title="SoundCloud",
+        uploader="",
+    )
+    await download_track(
+        message, track, message.from_user.id if message.from_user else None
+    )
+
+
 async def handle_music_link(message: Message, url: str) -> None:
     """Spotify/Apple Music/Яндекс.Музыка → ищем трек по «исполнитель название»."""
     status = await message.answer("🔗 Разбираю ссылку…")
@@ -1617,6 +1632,12 @@ async def handle_link(message: Message, url: str) -> None:
             "с доступом к аккаунту, а это отдельная история.\n"
             "Пришлите прямую ссылку на видео (TikTok, VK, X и т.д.)."
         )
+        return
+
+    # SoundCloud — аудиосервис: страницы с видео у него нет, поэтому ссылку
+    # сразу качаем в mp3, а не гоняем через «видео»-путь с выбором форматов.
+    if is_soundcloud(url):
+        await handle_audio_link(message, url)
         return
 
     # X: свой путь — посты с несколькими фото получают меню «склеить/все»

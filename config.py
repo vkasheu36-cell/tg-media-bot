@@ -15,7 +15,7 @@ BASE_DIR = Path(__file__).resolve().parent
 BOT_TOKEN: str = (os.getenv("BOT_TOKEN") or "").strip()
 
 # Версия сборки — видна в /ping: по ней сразу понятно, доехал ли новый код.
-BUILD: str = "2026-11-16"
+BUILD: str = "2026-12-06"
 
 
 def _parse_ids(raw: str) -> set[int]:
@@ -139,6 +139,17 @@ COBALT_SERVICES: str = (
 
 # Необязательно: прокси только для запросов в cobalt (не для Telegram).
 COBALT_PROXY: str | None = (os.getenv("COBALT_PROXY") or "").strip() or None
+
+# Необязательно: публичный client_id SoundCloud. Главная страница сервиса
+# часто закрыта AWS WAF, и yt-dlp не может вытащить ключ сам («Unable to
+# extract client id»). Бот кладёт этот ключ в кэш yt-dlp и обходит страницу.
+# Значение по умолчанию — публичный ключ из веб-плеера SoundCloud. Если он
+# устарел, бот сам найдёт новый через виджет; ключ можно задать и вручную:
+# DevTools → Network → запрос к api-v2.soundcloud.com → параметр client_id.
+# off/none/0 — не подставлять ключ, отдать добычу yt-dlp.
+SOUNDCLOUD_CLIENT_ID: str = (
+    os.getenv("SOUNDCLOUD_CLIENT_ID") or "nIjtjiYnjkOhMyh5xrbqEW12DxeJVnic"
+).strip()
 
 # Cookies FurAffinity (необязательно): строка вида `a=…; b=…` из браузера.
 # Нужны только для работ 18+, которые FA без входа не показывает.

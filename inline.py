@@ -49,6 +49,7 @@ from downloader import (
     download_audio,
     download_media,
     is_music_link,
+    is_soundcloud,
     resolve_music_link,
     search,
 )
@@ -217,10 +218,14 @@ async def on_inline(query: InlineQuery) -> None:
 async def _answer_url(query: InlineQuery, url: str, username: str) -> None:
     results: list = []
 
-    for mode, title, description in (
+    modes = (
         ("video", "📷 Фото-видео", "Скачать видео или картинку, до 50 МБ"),
         ("audio", "🎵 Только звук", "Извлечь дорожку в mp3"),
-    ):
+    )
+    if is_soundcloud(url):
+        # У SoundCloud только звук — второй вариант «видео» бессмыслен.
+        modes = modes[1:]
+    for mode, title, description in modes:
         token = storage.save_pending({"kind": "media", "url": url, "mode": mode})
         results.append(
             InlineQueryResultArticle(
@@ -408,6 +413,10 @@ async def _inline_media(
 ) -> None:
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(dir=DOWNLOADS_DIR))
+    if is_soundcloud(url):
+        # Даже если токен сохранён со старым «видео»-режимом — у SoundCloud
+        # есть только звук, и дальше всё должно идти по аудио-ветке.
+        mode = "audio"
 
     cancel: threading.Event | None = None
     stop_task: asyncio.Task | None = None

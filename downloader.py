@@ -2638,6 +2638,11 @@ def friendly_error(exc: Exception, url: str | None = None) -> str:
             )
         return f"{prefix}нет подходящего качества.\nПопробуйте другую ссылку."
     if "no video could be found" in low:
+        if url and is_x(url):
+            return (
+                f"{prefix}не удалось достать медиа из поста.\n"
+                "Попробуйте ещё раз — сервисы, через которые бот читает X, иногда не отвечают."
+            )
         return f"{prefix}в этом посте нет видео, а картинку получить не удалось."
     if "sign in to confirm" in low or "not a bot" in low:
         if url and is_youtube(url):
